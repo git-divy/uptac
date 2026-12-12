@@ -1,7 +1,7 @@
 /*
  * AI-GENERATED SECTION (ChatGPT Codex): the complete program below was
  * generated from the student's recorded prompt. Review, understand, and edit
- * it before submission; see AI_USAGE.md for the required disclosure record.
+ * it before submission; see docs/AI_USAGE.md for the required disclosure record.
  *
  * DSUC Assignment 1 - one program, three roles.
  * Build: gcc -Wall -Wextra -O2 -o common common.c
@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #define LINE 4096
@@ -97,6 +98,11 @@ static int listenOn(const char *port) {
         close(fd); fd = -1;
     }
     freeaddrinfo(result);
+    if (fd >= 0) {
+        struct timeval timeout = {2, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    }
     return fd;
 }
 
@@ -150,21 +156,21 @@ static void listToText(char *out, size_t size, int clearAfter) {
 
 static void runDataServer(int client) {
     char line[LINE], reply[LINE];
-    while (readLine(client, line, sizeof(line))) {
-        int item;
-        if (sscanf(line, "ADD %d", &item) == 1) {
-            createLinkedListNode(item);
-            insertLinkedListNode();
-            sendAll(client, "OK\n");
-        } else if (strcmp(line, "LIST") == 0) {
-            listToText(reply, sizeof(reply), 0);
-            sendAll(client, reply);
-        } else if (strcmp(line, "TAKE") == 0) {
-            listToText(reply, sizeof(reply), 1);
-            sendAll(client, reply);
-        } else {
-            sendAll(client, "ERROR unknown server command\n");
-        }
+    int item;
+    /* Master opens one connection per command; reply, then close it. */
+    if (!readLine(client, line, sizeof(line))) return;
+    if (sscanf(line, "ADD %d", &item) == 1) {
+        createLinkedListNode(item);
+        insertLinkedListNode();
+        sendAll(client, "OK\n");
+    } else if (strcmp(line, "LIST") == 0) {
+        listToText(reply, sizeof(reply), 0);
+        sendAll(client, reply);
+    } else if (strcmp(line, "TAKE") == 0) {
+        listToText(reply, sizeof(reply), 1);
+        sendAll(client, reply);
+    } else {
+        sendAll(client, "ERROR unknown server command\n");
     }
 }
 
