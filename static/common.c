@@ -1,22 +1,14 @@
 /*
- * AI-GENERATED SECTION (ChatGPT Codex): the complete program below was
- * generated from the student's recorded prompt. Review, understand, and edit
- * it before submission; see final_chat_history.md for the disclosure record.
- *
- * DSUC Assignment 1 - one program, three roles.
- * Build: gcc -Wall -Wextra -O2 -o common common.c
- *
- * Server-1: ./common server-1 5001
- * Server-2: ./common server-2 5002
- * Master:   ./common master 5000 <server1-ip> 5001 <server2-ip> 5002
- *
- * The protocol intentionally uses one short text command per TCP line so that
- * client.py can be run unchanged from Windows.
+ * ===================== AI-GENERATED SECTION: whole file =====================
+ * Tools: ChatGPT Codex (original version), Claude (reply newline, timeout, safe migration,
+ * item limit and SIGPIPE fixes, marked "AI fix (Claude)").
+ * See docs_md/chat_history.md.
+ * ============================================================================
  */
-
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,7 +16,8 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#define LINE 4096
+#define LINE 8192
+#define MAX_ITEMS 600 /* AI fix (Claude): every list fits in one reply line */
 
 typedef struct Node {
     int item;
@@ -123,6 +116,11 @@ static int connectTo(const char *host, const char *port) {
     if (getaddrinfo(host, port, &hints, &result) != 0) return -1;
     for (p = result; p != NULL; p = p->ai_next) {
         fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (fd >= 0) { /* AI fix (Claude): 2 second Master-to-server timeout */
+            struct timeval timeout = {2, 0};
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+        }
         if (fd >= 0 && connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
         if (fd >= 0) close(fd);
         fd = -1;
@@ -188,12 +186,14 @@ static void runDataServer(int client) {
 
 /* Master has its own arrival history, so VIEW ALL still works after migration. */
 static Node *arrivalStart = NULL, *arrivalLast = NULL;
+static int arrivalCount = 0;
 static void rememberArrival(int item) {
     Node *n = malloc(sizeof(*n));
     if (n == NULL) { perror("malloc"); exit(1); }
     n->item = item; n->next = NULL;
     if (arrivalStart == NULL) arrivalStart = n; else arrivalLast->next = n;
     arrivalLast = n;
+    arrivalCount++;
 }
 static void arrivalToText(char *out, size_t size) {
     Node *p = arrivalStart;
@@ -210,16 +210,24 @@ static void printMaster(const char *action) {
     fflush(stdout);
 }
 
-/* Required migration function. The Master moves every item, in source order. */
+/* Required migration function. The Master moves every item, in source order.
+   AI fix (Claude): the source is cleared only after the destination has
+   accepted every item, so an unavailable server does not lose data. */
+static int migrationOk = 0;
 void migrateLinkedList(int x, int y) {
-    char reply[LINE], command[64];
+    char list[LINE], reply[LINE], command[64];
     char *token;
-    if (!askServer(x, "TAKE\n", reply, sizeof(reply))) return;
-    token = strtok(reply, " ");              /* VALUES */
+    migrationOk = 0;
+    if (!askServer(x, "LIST\n", list, sizeof(list))) return;
+    if (strncmp(list, "VALUES", 6) != 0) return;
+    token = strtok(list, " ");               /* VALUES */
     while ((token = strtok(NULL, " ")) != NULL) {
         snprintf(command, sizeof(command), "ADD %d\n", atoi(token));
-        if (!askServer(y, command, reply, sizeof(reply))) return;
+        if (!askServer(y, command, reply, sizeof(reply)) ||
+            strcmp(reply, "OK") != 0) return;
     }
+    if (!askServer(x, "TAKE\n", reply, sizeof(reply))) return;
+    migrationOk = 1;
 }
 
 static void runMaster(int client) {
@@ -227,6 +235,10 @@ static void runMaster(int client) {
     while (readLine(client, line, sizeof(line))) {
         int item, a, b, target;
         if (sscanf(line, "PUT %d", &item) == 1) {
+            if (arrivalCount >= MAX_ITEMS) { /* AI fix (Claude) */
+                sendAll(client, "ERROR storage is full\n");
+                continue;
+            }
             target = (item % 2 == 0) ? 1 : 2;
             snprintf(command, sizeof(command), "ADD %d\n", item);
             if (askServer(target, command, reply, sizeof(reply)) && strcmp(reply, "OK") == 0) {
@@ -239,7 +251,10 @@ static void runMaster(int client) {
         } else if (sscanf(line, "VIEW %d", &a) == 1 && (a == 1 || a == 2)) {
             snprintf(command, sizeof(command), "VIEW Server-%d", a);
             printMaster(command);
-            if (askServer(a, "LIST\n", reply, sizeof(reply))) sendAll(client, reply);
+            if (askServer(a, "LIST\n", reply, sizeof(reply))) {
+                sendAll(client, reply);
+                sendAll(client, "\n"); /* AI fix (Claude): client waits for newline */
+            }
             else sendAll(client, "ERROR data server is unavailable\n");
         } else if (strcmp(line, "VIEW ALL") == 0) {
             printMaster("VIEW ALL (arrival order)");
@@ -249,8 +264,13 @@ static void runMaster(int client) {
                    (a == 1 || a == 2) && (b == 1 || b == 2) && a != b) {
             migrateLinkedList(a, b);
             snprintf(command, sizeof(command), "MOVE Server-%d -> Server-%d", a, b);
-            printMaster(command);
-            snprintf(reply, sizeof(reply), "OK moved Server-%d to Server-%d\n", a, b);
+            if (migrationOk) {
+                printMaster(command);
+                snprintf(reply, sizeof(reply), "OK moved Server-%d to Server-%d\n", a, b);
+            } else {
+                printMaster("MOVE failed");
+                snprintf(reply, sizeof(reply), "ERROR move failed; check both data servers\n");
+            }
             sendAll(client, reply);
         } else if (strcmp(line, "HELP") == 0) {
             sendAll(client, "Commands: PUT <integer> | VIEW 1 | VIEW 2 | VIEW ALL | MOVE 1 2 | MOVE 2 1 | QUIT\n");
@@ -276,6 +296,7 @@ int main(int argc, char **argv) {
     } else if (strcmp(argv[1], "server-1") != 0 && strcmp(argv[1], "server-2") != 0) {
         fprintf(stderr, "Role must be server-1, server-2, or master.\n"); return 1;
     }
+    signal(SIGPIPE, SIG_IGN); /* AI fix (Claude): a closed peer must not kill us */
     listener = listenOn(argv[2]);
     if (listener < 0) { perror("listen"); return 1; }
     roleName = argv[1];
